@@ -280,6 +280,136 @@ describe("ocupación concurrente en PostgreSQL", { concurrency: false }, () => {
     await comprobarContadores();
   });
 
+  // --- Registro asistido (migración 13, S-53): mismo contador, mismo bloqueo por zona. ---
+
+  async function administradores(cantidad) {
+    const ids = await usuarios(cantidad);
+    const sesiones = ids.map(() => randomUUID());
+    await pool.query("insert into auth.sessions(id, user_id) select unnest($1::uuid[]), unnest($2::uuid[])", [sesiones, ids]);
+    await pool.query("update public.profiles set rol = 'admin' where id = any($1::uuid[])", [ids]);
+    return ids.map((id, i) => ({ id, sid: sesiones[i] }));
+  }
+
+  /** Abre una transacción como administrador autenticado; el llamador confirma o revierte. */
+  async function transaccionAdmin({ id, sid }) {
+    const cliente = await pool.connect();
+    await cliente.query("begin");
+    await cliente.query("set local role authenticated");
+    await cliente.query("select set_config('request.jwt.claims', $1, true)",
+      [JSON.stringify({ sub: id, session_id: sid, role: "authenticated" })]);
+    return cliente;
+  }
+
+  async function rpcAdmin(admin, sql, parametros) {
+    const cliente = await transaccionAdmin(admin);
+    try {
+      const { rows } = await cliente.query(sql, parametros);
+      await cliente.query("commit");
+      return rows[0];
+    } finally { await cliente.query("rollback"); cliente.release(); }
+  }
+
+  const sqlEntradaAsistida = "select * from public.registrar_entrada_asistida($1, $2)";
+  const sqlSalidaAsistida = "select * from public.registrar_salida_asistida($1)";
+
+  it("mezcla 12 entradas por QR y 12 asistidas concurrentes sin perder ninguna", async () => {
+    const ids = await usuarios(12);
+    const [admin] = await administradores(1);
+    const payload = `v1.${zonaA}.entrada.${Math.floor(Date.now() / 45000)}`;
+    const token = `${payload}.${createHmac("sha256", secreto).update(payload).digest("hex")}`;
+    const resultados = await Promise.all([
+      ...ids.map(async (id) => {
+        const cliente = await pool.connect();
+        try {
+          await cliente.query("begin");
+          await cliente.query("set local role authenticated");
+          await cliente.query("select set_config('request.jwt.claims', $1, true)", [JSON.stringify({ sub: id, role: "authenticated" })]);
+          const { rows } = await cliente.query("select public.registrar_scan($1) as resultado", [token]);
+          await cliente.query("commit");
+          return rows[0].resultado;
+        } finally { await cliente.query("rollback"); cliente.release(); }
+      }),
+      ...ids.map(async () => (await rpcAdmin(admin, sqlEntradaAsistida, [zonaA, randomUUID()])).resultado),
+    ]);
+    assert.deepEqual(resultados, [...ids.map(() => "entrada_ok"), ...ids.map(() => "entrada_ok")]);
+    await comprobarContadores();
+    assert.equal((await pool.query("select cantidad from public.ocupacion_actual where zona_id = $1", [zonaA])).rows[0].cantidad, 24);
+  });
+
+  it("dos administradores que cierran la misma visita producen una sola salida", async () => {
+    const [uno, dos] = await administradores(2);
+    const { visita_id } = await rpcAdmin(uno, sqlEntradaAsistida, [zonaA, randomUUID()]);
+    const a = await transaccionAdmin(uno);
+    const b = await transaccionAdmin(dos);
+    let pendiente;
+    try {
+      assert.equal((await a.query(sqlSalidaAsistida, [visita_id])).rows[0].resultado, "salida_ok");
+      pendiente = b.query(sqlSalidaAsistida, [visita_id]).then((r) => r.rows[0].resultado);
+      await esperarBloqueo(b, a);
+      await a.query("commit");
+      assert.equal(await pendiente, "sin_visita_abierta");
+      await b.query("commit");
+    } finally {
+      await a.query("rollback"); await b.query("rollback");
+      a.release(); b.release();
+    }
+    await comprobarContadores();
+    const { rows } = await pool.query("select cerrada_por from public.sesiones where id = $1", [visita_id]);
+    assert.deepEqual(rows, [{ cerrada_por: uno.id }]);
+  });
+
+  it("la misma solicitud enviada dos veces a la vez crea una sola visita", async () => {
+    const [admin] = await administradores(1);
+    const solicitud = randomUUID();
+    const a = await transaccionAdmin(admin);
+    const b = await transaccionAdmin(admin);
+    let pendiente;
+    try {
+      const primera = (await a.query(sqlEntradaAsistida, [zonaA, solicitud])).rows[0];
+      pendiente = b.query(sqlEntradaAsistida, [zonaA, solicitud]).then((r) => r.rows[0]);
+      await esperarBloqueo(b, a);
+      await a.query("commit");
+      const segunda = await pendiente;
+      await b.query("commit");
+      assert.equal(segunda.resultado, "entrada_ok");
+      assert.equal(segunda.visita_id, primera.visita_id);
+    } finally {
+      await a.query("rollback"); await b.query("rollback");
+      a.release(); b.release();
+    }
+    assert.equal((await pool.query("select count(*)::integer as n from public.sesiones")).rows[0].n, 1);
+    await comprobarContadores();
+  });
+
+  it("el cron espera una entrada asistida y guarda un snapshot coherente", async () => {
+    const [admin] = await administradores(1);
+    const a = await transaccionAdmin(admin);
+    const b = await pool.connect();
+    let pendiente;
+    try {
+      await a.query(sqlEntradaAsistida, [zonaA, randomUUID()]);
+      pendiente = b.query("select public.cron_snapshot()");
+      await esperarBloqueo(b, a);
+      await a.query("commit");
+      await pendiente;
+    } finally { await a.query("rollback"); a.release(); b.release(); }
+    await comprobarContadores();
+    const { rows } = await pool.query("select cantidad from public.snapshots_ocupacion where zona_id = $1", [zonaA]);
+    assert.deepEqual(rows.map((f) => f.cantidad), [1]);
+  });
+
+  it("la migración 13 se puede reaplicar sin alterar visitas ni contador", async () => {
+    const [admin] = await administradores(1);
+    const [id] = await usuarios(1);
+    await entrada(id);
+    await rpcAdmin(admin, sqlEntradaAsistida, [zonaA, randomUUID()]);
+    const sql = await readFile(path.join(carpetaSql, "20261207000000_registro_asistido.sql"), "utf8");
+    await pool.query(sql);
+    await pool.query(sql);
+    await comprobarContadores();
+    assert.equal((await pool.query("select cantidad from public.ocupacion_actual where zona_id = $1", [zonaA])).rows[0].cantidad, 2);
+  });
+
   it("mantiene los permisos internos y la verificación del esquema", async () => {
     for (const funcion of ["refrescar_ocupacion(uuid)", "actualizar_ocupacion()", "cron_snapshot()"]) {
       const { rows } = await pool.query(`select

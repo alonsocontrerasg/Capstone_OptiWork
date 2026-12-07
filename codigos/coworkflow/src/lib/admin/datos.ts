@@ -32,6 +32,24 @@ export async function listarZonasAdmin(): Promise<ZonaPublica[]> {
   return (data ?? []) as ZonaPublica[];
 }
 
+export const MAX_VISITAS_ASISTIDAS = 200;
+export type VisitaAsistidaAbierta = { id: string; zona_id: string; entrada_at: string };
+
+/**
+ * Visitas asistidas abiertas (S-53). Lee con la política `sesiones_select_admin` (RLS): solo
+ * id, zona y hora de entrada; nunca user_id ni quién la registró. Orden más antigua primero.
+ */
+export async function listarVisitasAsistidasAbiertas(): Promise<VisitaAsistidaAbierta[]> {
+  const cliente = await crearClienteServidor();
+  const { data, error } = await cliente.from("sesiones")
+    .select("id, zona_id, entrada_at")
+    .eq("origen", "asistida").is("salida_at", null)
+    .order("entrada_at", { ascending: true }).order("id", { ascending: true })
+    .limit(MAX_VISITAS_ASISTIDAS);
+  if (error) throw new Error("No se pudieron cargar las visitas asistidas");
+  return (data ?? []) as VisitaAsistidaAbierta[];
+}
+
 function normalizar(filas: EventoFila[]): EventoAdmin[] {
   return filas.map((f) => ({ ts: f.ts, tipo: f.tipo, resultado: f.resultado,
     usuario: seudonimoUsuario(f.user_id), zona: f.zonas?.nombre ?? "Sin zona" }));

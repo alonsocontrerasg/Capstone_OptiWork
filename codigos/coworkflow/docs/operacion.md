@@ -106,6 +106,48 @@ Esto es seudonimización: los horarios individuales siguen siendo información d
 administrativo. Rotar la clave QR cambia los seudónimos. El CSV neutraliza fórmulas y escapa
 comas, comillas y saltos de línea.
 
+## Registro asistido (migración 13)
+
+Sirve para personas que no pueden escanear el QR. Un administrador usa **Registrar entrada
+asistida** en `/admin` y, al irse la persona, **Registrar salida** en la lista de visitas abiertas.
+No se pide ni se guarda ningún dato de la persona.
+
+**Aplicar la migración** (el propietario, a mano, después de respaldar):
+
+1. Ejecutar completa `supabase/migrations/20261207000000_registro_asistido.sql` en el SQL Editor.
+   Es transaccional, idempotente y compatible con la app desplegada: las sesiones existentes y
+   `registrar_scan` quedan con `origen = 'qr'` por el valor por defecto. Por eso puede aplicarse
+   antes de desplegar el frontend; la sección nueva de `/admin` necesita la migración.
+2. Si la autoverificación del final falla, la transacción se revierte sola y no queda nada a medias.
+3. Ejecutar `supabase/verificacion.sql` (debe terminar con `Verificación OK`).
+
+**Prueba funcional:** con la zona en horario, registrar una entrada asistida y comprobar que el
+contador del dashboard sube en 1 y que la visita aparece en la lista; registrar la salida y comprobar
+que baja en 1. Fuera de horario o con la zona desactivada, ambos botones responden con un aviso y no
+cambian nada, igual que el QR.
+
+**Auditoría** (SQL Editor; contiene identificadores de administradores, no exportar):
+
+```sql
+select id, zona_id, entrada_at, salida_at, cierre, registrada_por, cerrada_por
+from public.sesiones
+where origen = 'asistida'
+order by entrada_at desc
+limit 100;
+```
+
+**Visitas olvidadas:** no se borran ni se editan a mano. El cierre automático las cierra a las 8 h o
+al terminar el horario (`cierre = 'auto'`, `cerrada_por` vacío) y no cuentan para la permanencia.
+
+**Baja de un administrador:** quitarle el rol (`update public.profiles set rol = 'usuario' ...`), que
+corta su acceso de inmediato. Borrar su cuenta falla mientras existan visitas asistidas suyas de
+menos de 90 días (`on delete restrict`, para conservar la auditoría); se puede borrar después de que
+la retención las purgue.
+
+**Estadísticas:** las visitas asistidas suman a ocupación, snapshots y entradas/salidas diarias, pero
+no a «personas distintas» (son anónimas). La permanencia promedio incluye las salidas marcadas por un
+administrador. Detalle en `docs/modelo-datos.md` y S-53.
+
 ## Recuperación
 
 | Síntoma | Acción |
@@ -117,6 +159,8 @@ comas, comillas y saltos de línea.
 | QR nuevo rechazado | Comprobar igualdad de clave/ventana sin mostrar secretos |
 | Contador incoherente | Comparar sesiones abiertas, verificar y reconciliar con autorización |
 | CSV devuelve 413 | Reducir período o filtrar una zona |
+| Registro asistido responde 403 | Reautenticarse; comprobar rol admin y migración 13 |
+| No se puede borrar la cuenta de un admin | Tiene visitas asistidas < 90 días: quitarle el rol |
 
 Ante un fallo del frontend, volver al despliegue anterior de Vercel. No borrar estancias ni
 revertir la corrección concurrente. Una reversión SQL requiere revisión y otra migración.

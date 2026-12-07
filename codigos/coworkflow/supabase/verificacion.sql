@@ -1,6 +1,6 @@
 -- ============================================================
--- CoworkFlow · verificacion.sql — Etapa 2 (ampliado en Etapas 5 y 6b)
--- Ejecutar en el SQL Editor DESPUÉS de aplicar las 12 migraciones y el seed.
+-- CoworkFlow · verificacion.sql — Etapa 2 (ampliado en Etapas 5, 6b y registro asistido)
+-- Ejecutar en el SQL Editor DESPUÉS de aplicar las 13 migraciones y el seed.
 -- Corre como postgres. Si todo está bien termina con:
 --   NOTICE: Verificación OK ...
 -- Si algo falla, lanza una excepción listando los problemas encontrados.
@@ -31,6 +31,8 @@ declare
     to_regprocedure('public.es_admin()'),
     to_regprocedure('public.sesion_vigente()'),
     to_regprocedure('public.actualizar_configuracion_zona(uuid,text,integer,integer,integer,boolean,jsonb)'),
+    to_regprocedure('public.registrar_entrada_asistida(uuid,uuid)'),
+    to_regprocedure('public.registrar_salida_asistida(uuid)'),
     to_regprocedure('public.permanencia_promedio(uuid,timestamptz,timestamptz)'),
     to_regprocedure('public.personas_distintas(uuid,timestamptz,timestamptz)'),
     to_regprocedure('public.ocupacion_por_franja(uuid,integer)'),
@@ -244,6 +246,8 @@ begin
     'public.es_admin()',
     'public.sesion_vigente()',
     'public.actualizar_configuracion_zona(uuid,text,integer,integer,integer,boolean,jsonb)',
+    'public.registrar_entrada_asistida(uuid,uuid)',
+    'public.registrar_salida_asistida(uuid)',
     'public.obtener_secreto_qr()',
     'public.zona_abierta(uuid)',
     'public.zona_abierta_en(uuid,timestamptz)',
@@ -299,7 +303,14 @@ begin
         end if;
       end if;
     elsif v_nombre in ('public.registrar_scan', 'public.registrar_consentimiento', 'public.es_admin',
-                      'public.sesion_vigente', 'public.actualizar_configuracion_zona') then
+                      'public.sesion_vigente', 'public.actualizar_configuracion_zona',
+                      'public.registrar_entrada_asistida', 'public.registrar_salida_asistida') then
+      -- Las RPC asistidas no conservan el EXECUTE implícito de PUBLIC (S-53).
+      if v_nombre in ('public.registrar_entrada_asistida', 'public.registrar_salida_asistida')
+         and (v_acl is null or exists (select 1 from aclexplode(v_acl) a
+                                       where a.grantee = 0 and a.privilege_type = 'EXECUTE')) then
+        v_errores := v_errores || format('%s conserva EXECUTE para PUBLIC', v_firma);
+      end if;
       if v_anon then
         v_errores := v_errores || format('%s NO debe ser ejecutable por anon', v_firma);
       end if;
@@ -466,12 +477,34 @@ begin
     end if;
   end if;
 
+  -- 16) Registro asistido (migración 13, S-53): visitas anónimas coherentes y auditables.
+  if not exists (select 1 from pg_constraint
+                 where conrelid = 'public.sesiones'::regclass
+                   and conname = 'sesiones_origen_coherente' and contype = 'c' and convalidated) then
+    v_errores := v_errores || 'Falta el check sesiones_origen_coherente (migración 13)'::text;
+  end if;
+  if (select count(*) from pg_constraint
+      where conrelid = 'public.sesiones'::regclass and contype = 'f'
+        and confrelid = 'auth.users'::regclass and confdeltype = 'r') <> 2 then
+    v_errores := v_errores || 'registrada_por/cerrada_por deben usar on delete restrict (migración 13)'::text;
+  end if;
+  if to_regclass('public.sesiones_asistida_solicitud') is null
+     or to_regclass('public.sesiones_asistidas_abiertas') is null then
+    v_errores := v_errores || 'Faltan índices de registro asistido (migración 13)'::text;
+  end if;
+  -- Sin datos personales: una visita asistida nunca tiene user_id.
+  select count(*) into v_total from public.sesiones
+  where origen = 'asistida' and user_id is not null;
+  if v_total > 0 then
+    v_errores := v_errores || format('%s visitas asistidas con user_id', v_total);
+  end if;
+
   -- Resultado
   if array_length(v_errores, 1) > 0 then
     raise exception 'Verificación FALLÓ (% problemas):%  %',
       array_length(v_errores, 1), E'\n - ', array_to_string(v_errores, E'\n - ');
   end if;
 
-  raise notice 'Verificación OK: RLS, políticas, privilegios, funciones, horario semanal, agregados del dashboard, Realtime y cron correctos.';
+  raise notice 'Verificación OK: RLS, políticas, privilegios, funciones, horario semanal, registro asistido, agregados del dashboard, Realtime y cron correctos.';
 end $$;
 

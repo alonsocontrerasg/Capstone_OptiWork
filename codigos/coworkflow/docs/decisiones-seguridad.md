@@ -1877,6 +1877,55 @@ No se añaden comodines ni destinos nuevos al desplegar con Supabase HTTPS. La r
 comprueba también la conexión «En vivo» en ambos motores; usuarios, horarios y valores de
 estrés se crean exclusivamente en servicios locales descartables.
 
+### S-53 · Registro asistido de visitas anónimas
+
+**Amenazas:** (1) que una función de escritura nueva amplíe lo que puede hacer un usuario común o
+el público; (2) que la ayuda a personas sin QR (por ejemplo, ciegas o sin celular) deje datos que
+las identifiquen; (3) que un doble toque o un reintento infle el contador; (4) que el registro
+asistido se salte las reglas de negocio o rompa la corrección concurrente de S-47.
+
+**Decisiones:**
+
+- **Sin datos personales.** La visita es una fila de `sesiones` con `origen = 'asistida'` y
+  `user_id NULL`: no hay nombre, correo ni cuenta. Solo se guardan zona, horas y, para auditoría,
+  qué administrador marcó la entrada (`registrada_por`) y la salida (`cerrada_por`). El check
+  `sesiones_origen_coherente` impide mezclar una visita asistida con un usuario, o una sesión QR con
+  columnas de auditoría. El panel lista solo id, zona y hora de entrada; no aparecen en el historial
+  ni en el CSV de escaneos.
+- **Columnas en `sesiones`, no tabla nueva.** Así hereda sin cambios el contador concurrente (mismo
+  trigger y mismo bloqueo por zona), los snapshots, el cierre automático, el resumen diario y la
+  retención de 90 días. No se redefine ninguna función ya auditada.
+- **SECURITY DEFINER con `es_admin()` primero.** `registrar_entrada_asistida` y
+  `registrar_salida_asistida` exigen rol `admin` **y** sesión de Auth vigente (S-49) antes de
+  cualquier lectura o escritura. Se eligió DEFINER, y no INVOKER como en S-50, porque INVOKER
+  exigiría conceder `INSERT/UPDATE` sobre `sesiones` a `authenticated`, es decir, abrir permisos de
+  tabla. El único permiso nuevo es `EXECUTE` sobre estas dos funciones para `authenticated` (revocado
+  a `PUBLIC` y `anon`). La autoverificación de la migración y `verificacion.sql` comprueban que
+  `anon`/`authenticated` siguen sin escritura sobre `sesiones`. El servidor web sigue sin `service_role`.
+- **Borde igual que el resto de `/admin`.** `POST /api/admin/asistido` valida origen, `Content-Type`,
+  límite por IP (60/min), tamaño (1 KiB), sesión verificada y rol (`autorizarAdmin`, 30/min por
+  administrador) y un esquema zod estricto (unión discriminada, sin campos extra). Los resultados de
+  la RPC se validan contra una lista cerrada: un valor desconocido responde 500 (falla cerrada, S-33).
+  Respuestas `private, no-store`, sin registrar cuerpos ni identificadores.
+- **Idempotencia en vez de cooldown.** No hay persona identificada a la que aplicar el cooldown de
+  30 s. Cada clic envía un `solicitud_id` aleatorio con índice único parcial
+  `(registrada_por, solicitud_id)`: un reintento devuelve la misma visita, incluso si dos peticiones
+  iguales llegan a la vez.
+- **Mismas reglas de negocio que el QR.** Zona activa y horario semanal (`zona_abierta`) para entrada
+  **y** salida; las visitas olvidadas las cierra el cron con `cierre = 'auto'` y sin autor. La salida
+  bloquea la fila (`FOR UPDATE`): si dos administradores cierran la misma visita, solo uno lo logra.
+- **k-anonimato intacto.** `count(distinct user_id)` ignora `NULL`: las visitas asistidas no cuentan
+  como personas ni desbloquean `k = 5`. La permanencia sí incluye las cerradas manualmente, pero solo
+  se publica con ≥ 5 personas identificadas en el conjunto.
+- **Auditoría que no se borra sola.** `registrada_por`/`cerrada_por` usan `on delete restrict`: borrar
+  la cuenta de un administrador con visitas de menos de 90 días falla. Para dar de baja a un
+  administrador se le quita el rol (efecto inmediato por S-49); la cuenta puede borrarse cuando la
+  retención haya purgado sus visitas.
+
+**Límites conocidos:** una visita asistida es poco frecuente y la persona puede ser reconocible en el
+lugar; por eso no se guarda ningún dato suyo, pero las horas siguen siendo información administrativa.
+`cierre = 'usuario'` significa «cierre manual» (QR o administrador); `origen` distingue ambos casos.
+
 ## Control de cambios
 
 | Fecha | Cambio |
@@ -1900,4 +1949,4 @@ estrés se crean exclusivamente en servicios locales descartables.
 | 2026-11-12 | Etapa 5 (Tandas 3, 4a y 4b + correcciones de este paso): isla de Realtime con un cliente de navegador sin sesión, solo `ocupacion_actual` filtrada por zona, eventos validados y `router.refresh()` tras una reconexión (S-42); script de simulación local con `service_role` leída del entorno, confirmación escribiendo el host, cuentas `sim-*` baneadas y `--dry-run`/`--reemplazar`/`--limpiar` (S-43, con el hallazgo corregido de las contraseñas derivadas de un PRNG con semilla fija). Se corrigen afirmaciones que no coincidían con el código: S-37 (el selector 7/30 son enlaces `?rango=` renderizados en el servidor, con una sola serie del rango más las franjas de 30 días del mapa, y el costo real de hasta 7 consultas por visita anónima sin rate limit), S-38 (el mapa de calor no viaja al navegador: es HTML del servidor; al cliente solo llegan ≤24 puntos por gráfico), S-39 (el nonce no es la razón: React aplica `style` por CSSOM; verificado sin errores de CSP en build de producción con datos el 2026-11-12), S-40 (límite explícito: las celdas no tienen k-anonimato; el k=5 de S-18/S-23 aplica solo a permanencia y personas distintas), S-41 (verificado que desaparece el error de `unsafe-eval`; se añade que Zod pesa en todas las páginas) y S-03/S-04 (consumidores reales y RPC que usa el dashboard). S-37 y S-38 se mueven a la sección de la Etapa 5 y se declaran las limitaciones conocidas (una caída de Supabase se ve como 404, lecturas sin rate limit, `router.refresh()` sin freno) |
 | 2026-11-18 | Etapa 6b: horario semanal por zona (S-45). Migración 10 (`horarios_zona`, `zona_abierta_en`, `ocupacion_por_franja` por día) y bloque de seed de `hub-providencia` (lun–jue 08:30–18:00, vie 08:30–17:00, fin de semana cerrado), aplicados en Supabase. `ZonaPublica.horarios_zona` se lee solo en `obtenerZonaPorSlug` (`COLUMNAS_CON_HORARIO`); `horarioDelDia` resuelve el día ISO con `diaSemanaEnZona` y `textoEstadoHorario` pasa a «abre el <día> a las HH:MM» cuando faltan más de un día («mañana» se mantiene). En la simulación local, sábado y domingo quedan con `PROBABILIDAD_ASISTENCIA = 0`. Verificado en Supabase: 5 filas de horario, `zona_abierta(hub)` = `true` un miércoles 16:30 y `ocupacion_por_franja(hub, 30)` solo con `dow` 1..5; las pruebas negativas se hicieron solo en un clúster PostgreSQL local temporal |
 | 2026-11-18 | Etapa 6a (Tanda 4): rediseño de presentación del flujo de escaneo. `GET /scan` resuelve el nombre y el horario de la zona con `obtenerZonaPorId` y `esquemaUuidZona` (S-46); la pantalla de resultado usa `PRESENTACION_RESULTADO_SCAN` (los 13 resultados, con tono éxito/aviso). `ConfirmacionScan` recibe `nombreZona`, `horaLocal` y `textoFueraHorario`; el POST, el `replaceState`, los redirects y las reglas de negocio no cambian. La portada con sesión queda como saludo corto + accesos rápidos y el consentimiento vigente como una línea |
-
+| 2026-12-07 | Registro asistido de visitas anónimas (S-53). Migración 13 (`20261207000000_registro_asistido.sql`): `sesiones.user_id` nullable, columnas `origen`/`registrada_por`/`cerrada_por`/`solicitud_id`, check de coherencia, FK `on delete restrict` e índices; RPC `registrar_entrada_asistida`/`registrar_salida_asistida` (DEFINER + `es_admin()`, solo `EXECUTE` para `authenticated`). `POST /api/admin/asistido` y sección «Registro asistido» en `/admin`. `verificacion.sql` ampliado. Probado solo en Supabase local (unitarias, RLS, concurrencia y E2E en Chromium y WebKit); la migración no se aplicó en producción |
