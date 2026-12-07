@@ -23,7 +23,9 @@ function urlQr(modo) {
 async function cantidad() { return (await db.query("select cantidad from public.ocupacion_actual where zona_id=$1",[zona])).rows[0].cantidad; }
 test.beforeAll(async () => { db = new pg.Client({ connectionString:dbUrl }); await db.connect(); });
 test.afterAll(async () => {
-  for (const id of creados) await adminCliente.auth.admin.deleteUser(id);
+  // Base descartable: las visitas asistidas protegen a su administrador (on delete restrict).
+  await db?.query("delete from public.sesiones where registrada_por = any($1::uuid[]) or cerrada_por = any($1::uuid[])",[creados]);
+  for (const id of creados) expect((await adminCliente.auth.admin.deleteUser(id)).error).toBeNull();
   await db?.end();
 });
 
@@ -85,6 +87,63 @@ test("admin guarda horario, exporta y pierde acceso al revocar su sesión", asyn
   await expect(page.getByRole("status").filter({ hasText:"Configuración guardada." })).toBeVisible();
   await page.screenshot({path:"test-results/admin-mobile.png",fullPage:true});
   expect((await db.query("select aforo_max from public.zonas where id=$1",[zona])).rows[0].aforo_max).toBe(120);
+
+  // Registro asistido (S-53): visita anónima que suma y resta en el contador en vivo.
+  const tablero = await page.context().newPage();
+  // «En vivo» se muestra con el SUBSCRIBED del canal; Realtime confirma después que escucha
+  // Postgres. Se espera esa confirmación del último canal para no perder el primer evento.
+  const canales = { ultimo:null, listos:new Set() };
+  tablero.on("websocket",(ws)=>ws.on("framereceived",({ payload })=>{
+    let mensaje; try { mensaje = JSON.parse(String(payload)); } catch { return; }
+    const [, , tema, tipo, cuerpo] = Array.isArray(mensaje) ? mensaje : [];
+    if (typeof tema !== "string" || !tema.startsWith("realtime:ocupacion_actual:")) return;
+    // Respuesta a un join (no a un leave): el canal vigente es el de mayor número.
+    const numero = Number(tema.split(":").at(-1));
+    if (tipo === "phx_reply" && cuerpo?.status === "ok" && Array.isArray(cuerpo.response?.postgres_changes)
+      && (canales.ultimo === null || numero > Number(canales.ultimo.split(":").at(-1)))) canales.ultimo = tema;
+    if (tipo === "system" && cuerpo?.extension === "postgres_changes" && cuerpo?.status === "ok") canales.listos.add(tema);
+  }));
+  await tablero.goto("/dashboard");
+  await expect(tablero.getByText("En vivo",{exact:true})).toBeVisible();
+  await expect.poll(()=>canales.ultimo !== null && canales.listos.has(canales.ultimo)).toBe(true);
+  const numero = tablero.getByRole("region",{ name:"Ahora en el cowork" }).locator("p.tabular-nums").first();
+  const inicial = await cantidad();
+  await expect(numero).toHaveText(String(inicial));
+  // responsive.spec.mjs renombra la zona sin restaurarla: se usa el nombre vigente.
+  const nombreZona = (await db.query("select nombre from public.zonas where id=$1",[zona])).rows[0].nombre;
+  const enZona = nombreZona.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  async function objetivoTactil(boton) { const caja = await boton.boundingBox(); expect(caja.height).toBeGreaterThanOrEqual(44); expect(caja.width).toBeGreaterThanOrEqual(44); }
+  const registrarEntrada = page.getByRole("button",{ name:"Registrar entrada asistida",exact:true });
+  await objetivoTactil(registrarEntrada);
+  // Doble clic rápido: dos clics en la MISMA tarea de JS, antes de que React vuelva a renderizar
+  // y deshabilite el botón. Solo debe salir una petición y quedar una visita abierta.
+  const envios = { pedidos:0, respuestas:0 };
+  const esAsistido = (url) => new URL(url).pathname === "/api/admin/asistido";
+  page.on("request",(r)=>{ if (esAsistido(r.url())) envios.pedidos += 1; });
+  page.on("response",(r)=>{ if (esAsistido(r.url())) envios.respuestas += 1; });
+  await registrarEntrada.evaluate((boton)=>{ boton.click(); boton.click(); });
+  await expect(page.getByRole("status").filter({ hasText:new RegExp(`Entrada asistida registrada a las \\d\\d:\\d\\d en ${enZona}\\.`) })).toBeVisible();
+  await expect.poll(()=>envios.respuestas).toBe(envios.pedidos);
+  expect(envios.pedidos).toBe(1);
+  expect(await cantidad()).toBe(inicial+1);
+  await expect(numero).toHaveText(String(inicial+1));
+  const visita = (await db.query("select user_id,registrada_por from public.sesiones where origen='asistida' and salida_at is null and registrada_por=$1",[id])).rows;
+  expect(visita).toEqual([{ user_id:null,registrada_por:id }]);
+  const registrarSalida = page.getByRole("button",{ name:new RegExp(`^Registrar salida, visita con entrada a las \\d\\d:\\d\\d en ${enZona}$`) });
+  await expect(registrarSalida).toHaveCount(1);
+  await objetivoTactil(registrarSalida);
+  await page.screenshot({path:"test-results/admin-asistido-mobile.png",fullPage:true});
+  await page.setViewportSize({ width:1280,height:800 });
+  await objetivoTactil(registrarEntrada); await objetivoTactil(registrarSalida);
+  await page.screenshot({path:"test-results/admin-asistido-escritorio.png",fullPage:true});
+  await registrarSalida.click();
+  await expect(page.getByRole("status").filter({ hasText:/Salida asistida registrada a las \d\d:\d\d/ })).toBeVisible();
+  await expect(page.getByText("No hay visitas asistidas abiertas.",{exact:true})).toBeVisible();
+  expect(await cantidad()).toBe(inicial);
+  await expect(numero).toHaveText(String(inicial));
+  expect((await db.query("select cierre,cerrada_por from public.sesiones where origen='asistida' and registrada_por=$1",[id])).rows).toEqual([{ cierre:"usuario",cerrada_por:id }]);
+  await tablero.close();
+
   const descarga = page.waitForEvent("download"); await page.getByRole("link",{ name:"Exportar CSV" }).click();
   expect((await descarga).suggestedFilename()).toBe("historial-optiwork.csv");
   await db.query("delete from auth.sessions where user_id=$1",[id]);

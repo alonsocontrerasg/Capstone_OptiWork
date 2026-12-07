@@ -20,6 +20,9 @@ Supabase, **en orden de nombre de archivo**, y al final se ejecuta `verificacion
 | 8 | `20261110000000_consentimiento_y_scan.sql` | Etapa 3: `sin_consentimiento`, RPC `registrar_consentimiento` y `registrar_scan` con gate de consentimiento |
 | 9 | `20261111000000_dashboard_agregados.sql` | Etapa 5: agregados del dashboard (`ocupacion_por_franja` y `ocupacion_hoy`) sobre `snapshots_ocupacion`, sin PII |
 | 10 | `20261118000000_horario_semanal.sql` | Etapa 6b: horario semanal (`horarios_zona`), `zona_abierta_en` y `ocupacion_por_franja` resuelta por el día de cada snapshot |
+| 11 | `20261119000000_ocupacion_concurrente.sql` | contador serializado por zona y triggers por sentencia (S-47) |
+| 12 | `20261120000000_administracion.sql` | `sesion_vigente()`, `es_admin()` con sesión revocable y `actualizar_configuracion_zona` (S-49, S-50) |
+| 13 | `20261207000000_registro_asistido.sql` | registro asistido de visitas anónimas: columnas de origen/auditoría en `sesiones` y RPC `registrar_entrada_asistida`/`registrar_salida_asistida` (S-53) |
 
 > ⚠️ La migración 8 empieza con un `alter type ... add value` **aislado**: hay que seleccionarlo y
 > ejecutarlo solo, y después el resto del archivo. Postgres no permite usar un valor nuevo de un enum
@@ -96,14 +99,25 @@ horario de su día (detalle en S-45).
 | Columna | Tipo | Notas |
 |---------|------|-------|
 | `id` | `uuid` PK | `default gen_random_uuid()` |
-| `user_id` | `uuid` | `references auth.users(id) on delete cascade` |
+| `user_id` | `uuid` | `references auth.users(id) on delete cascade`; `NULL` solo en visitas asistidas (migración 13) |
 | `zona_id` | `uuid` | `references zonas(id) on delete restrict` |
 | `entrada_at` | `timestamptz` | `default now()` |
 | `salida_at` | `timestamptz` | `NULL` = sesión abierta |
-| `cierre` | `tipo_cierre` | `NULL` si abierta; `usuario`/`auto` al cerrar |
+| `cierre` | `tipo_cierre` | `NULL` si abierta; `usuario` (cierre manual: QR o administrador) / `auto` (cron) al cerrar |
+| `origen` | `text` | `not null default 'qr'`; `'qr'` o `'asistida'` (migración 13) |
+| `registrada_por` | `uuid` | administrador que marcó la entrada asistida; `references auth.users(id) on delete restrict` |
+| `cerrada_por` | `uuid` | administrador que marcó la salida asistida; `NULL` si la cerró el cron; `on delete restrict` |
+| `solicitud_id` | `uuid` | clave de idempotencia de la entrada asistida (una por clic) |
 
 Índices: `sesiones_una_abierta_por_usuario` (UNIQUE parcial `where salida_at is null`,
-garantiza una sola sesión abierta por usuario), `sesiones_zona_abiertas`, `sesiones_zona_entrada`.
+garantiza una sola sesión abierta por usuario; varias visitas asistidas con `user_id NULL` pueden
+estar abiertas a la vez), `sesiones_zona_abiertas`, `sesiones_zona_entrada`,
+`sesiones_asistida_solicitud` (UNIQUE parcial `(registrada_por, solicitud_id) where origen = 'asistida'`)
+y `sesiones_asistidas_abiertas` (`(zona_id, entrada_at) where origen = 'asistida' and salida_at is null`).
+
+Check `sesiones_origen_coherente`: una sesión `qr` siempre tiene `user_id` y nunca columnas de
+auditoría ni `solicitud_id`; una `asistida` nunca tiene `user_id`, siempre tiene `registrada_por` y
+`solicitud_id`, y `cerrada_por` solo existe con `salida_at` y `cierre = 'usuario'`.
 
 ### `eventos_scan` (auditoría)
 | Columna | Tipo | Notas |
@@ -234,6 +248,8 @@ Todas son `SECURITY DEFINER` con `search_path` fijo. Se revoca `EXECUTE` a
 |---------|:------:|:---------------:|-----|
 | `registrar_scan(text)` | ✗ | ✓ | RPC de check-in/check-out (exige consentimiento) |
 | `registrar_consentimiento(integer)` | ✗ | ✓ | registra la aceptación del aviso (Ley 21.719) |
+| `registrar_entrada_asistida(uuid, uuid)` | ✗ | ✓ | entrada anónima asistida; dentro exige `es_admin()` (S-53) |
+| `registrar_salida_asistida(uuid)` | ✗ | ✓ | salida de una visita asistida abierta; dentro exige `es_admin()` (S-53) |
 | `es_admin()` | ✗ | ✓ | helper RLS |
 | `permanencia_promedio(...)` | ✓ | ✓ | estadística pública (solo `cierre = 'usuario'`) |
 | `personas_distintas(...)` | ✓ | ✓ | estadística pública (`count(distinct user_id)`) |
@@ -283,6 +299,43 @@ de `public.resultado_scan`, y `demasiados_intentos` sí viene de ella (paso 3).
 La versión 2 de la RPC (`20261110000000_consentimiento_y_scan.sql`) es una copia exacta de la
 migración 5 con **una sola** adición: el paso 2. Se mantuvo todo lo demás igual (incluido el orden y
 los comentarios) para que el diff sea auditable.
+
+## Registro asistido (migración 13, S-53)
+
+Para personas que no pueden escanear el QR (por ejemplo, personas ciegas o sin celular), un
+administrador marca la entrada y la salida desde `/admin`. La visita es **anónima**: es una fila de
+`sesiones` con `origen = 'asistida'` y `user_id NULL`; solo guarda zona, horas, `registrada_por`,
+`cerrada_por` y `solicitud_id`. No se escribe en `eventos_scan` (su enum no tiene estos resultados):
+la auditoría vive en las columnas de `sesiones` y, como el resto de los crudos, se purga a los 90 días.
+
+Ambas RPC son `SECURITY DEFINER` con `search_path` fijo, `EXECUTE` solo para `authenticated` y, como
+primera sentencia, `es_admin()` (rol `admin` + sesión de Auth vigente); si falla → `42501`. Argumentos
+nulos → `22023`. Devuelven una fila con un resultado de una lista cerrada:
+
+| RPC | Orden de verificación | Resultados |
+|-----|----------------------|------------|
+| `registrar_entrada_asistida(p_zona_id, p_solicitud)` → `(resultado, visita_id, hora)` | 1. misma `solicitud_id` del mismo admin ya registrada → devuelve esa visita (idempotente; otra zona → `22023`); 2. zona existente, `activa` y `zona_abierta` (mismas reglas que el paso 7 de `registrar_scan`); 3. `insert ... on conflict do nothing` | `entrada_ok`, `zona_inexistente`, `zona_inactiva`, `fuera_horario` |
+| `registrar_salida_asistida(p_visita_id)` → `(resultado, hora)` | 1. `select ... for update` de la visita asistida abierta; 2. zona `activa` y `zona_abierta` (igual que la salida por QR); 3. `salida_at = now()`, `cierre = 'usuario'`, `cerrada_por = auth.uid()` | `salida_ok`, `sin_visita_abierta`, `zona_inactiva`, `fuera_horario` |
+
+No hay cooldown de 30 s (no hay persona identificada a quien aplicarlo): lo reemplazan la clave de
+idempotencia, el botón deshabilitado mientras se envía y los límites de `POST /api/admin/asistido`
+(60/min por IP y 30/min por administrador).
+
+**Efecto en el resto del sistema (sin redefinir ninguna función):**
+
+- **Ocupación, snapshots y Realtime:** la visita abierta suma y la cerrada resta. El trigger por
+  sentencia de la migración 11 recalcula `ocupacion_actual` con el mismo bloqueo por zona (S-47).
+- **Cierre automático:** `cron_cierre_auto` cierra visitas asistidas olvidadas (> 8 h o fuera de
+  horario) con `cierre = 'auto'` y `cerrada_por NULL`.
+- **`resumen_diario`:** `entradas`, `salidas` y `sesiones_cerradas` incluyen las visitas asistidas.
+- **Personas distintas:** `count(distinct user_id)` ignora `NULL`, así que las visitas asistidas
+  **no cuentan como personas** ni ayudan a alcanzar `k = 5`. La cifra pasa a ser «personas
+  identificadas distintas» (una cota inferior): no se puede saber si dos visitas anónimas son la
+  misma persona, y así el k-anonimato nunca se debilita.
+- **Permanencia promedio:** las visitas cerradas por un administrador (`cierre = 'usuario'`)
+  **entran en el promedio**, porque su duración es real; las cerradas por el cron no. El umbral `k`
+  sigue contando solo personas identificadas, así que el promedio solo se publica con ≥ 5 personas
+  con QR en el conjunto (el de `resumen_diario.permanencia_prom_seg` sigue la misma regla).
 
 ## Formato del token QR (contrato con Etapa 3)
 
