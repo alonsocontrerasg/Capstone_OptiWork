@@ -20,10 +20,15 @@ export function RegistroAsistido({ zonas, visitas }: { zonas: ZonaAsistida[]; vi
   const [pendiente, setPendiente] = useState<string | null>(null);
   const [mensaje, setMensaje] = useState<Mensaje>(null);
   const aviso = useRef<HTMLParagraphElement>(null);
+  // Candado síncrono: `pendiente` es estado de React y no cambia hasta el siguiente render, así
+  // que dos clics en la misma tarea pasarían ambos (cada uno con otro solicitud_id). El ref sí
+  // se ve al instante. `pendiente` se mantiene solo para la interfaz.
+  const enCurso = useRef(false);
   const porId = new Map(zonas.map((z) => [z.id, z]));
 
   async function enviar(solicitud: SolicitudRegistroAsistido, clave: string) {
-    if (pendiente) return;
+    if (enCurso.current) return;
+    enCurso.current = true;
     setPendiente(clave); setMensaje(null);
     const zona = porId.get(solicitud.accion === "entrada" ? solicitud.zona_id
       : visitas.find((v) => v.id === solicitud.visita_id)?.zona_id ?? "");
@@ -45,7 +50,7 @@ export function RegistroAsistido({ zonas, visitas }: { zonas: ZonaAsistida[]; vi
       }
     } catch {
       siguiente = { error: true, texto: mensajeErrorAsistido(null) };
-    } finally { setPendiente(null); }
+    } finally { enCurso.current = false; setPendiente(null); }
     setMensaje(siguiente);
     // El botón de salida desaparece al refrescar: el foco va al mensaje para no perderse.
     requestAnimationFrame(() => aviso.current?.focus());

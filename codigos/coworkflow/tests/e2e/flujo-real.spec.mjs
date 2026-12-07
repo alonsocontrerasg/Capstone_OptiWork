@@ -115,8 +115,16 @@ test("admin guarda horario, exporta y pierde acceso al revocar su sesión", asyn
   async function objetivoTactil(boton) { const caja = await boton.boundingBox(); expect(caja.height).toBeGreaterThanOrEqual(44); expect(caja.width).toBeGreaterThanOrEqual(44); }
   const registrarEntrada = page.getByRole("button",{ name:"Registrar entrada asistida",exact:true });
   await objetivoTactil(registrarEntrada);
-  await registrarEntrada.click();
+  // Doble clic rápido: dos clics en la MISMA tarea de JS, antes de que React vuelva a renderizar
+  // y deshabilite el botón. Solo debe salir una petición y quedar una visita abierta.
+  const envios = { pedidos:0, respuestas:0 };
+  const esAsistido = (url) => new URL(url).pathname === "/api/admin/asistido";
+  page.on("request",(r)=>{ if (esAsistido(r.url())) envios.pedidos += 1; });
+  page.on("response",(r)=>{ if (esAsistido(r.url())) envios.respuestas += 1; });
+  await registrarEntrada.evaluate((boton)=>{ boton.click(); boton.click(); });
   await expect(page.getByRole("status").filter({ hasText:new RegExp(`Entrada asistida registrada a las \\d\\d:\\d\\d en ${enZona}\\.`) })).toBeVisible();
+  await expect.poll(()=>envios.respuestas).toBe(envios.pedidos);
+  expect(envios.pedidos).toBe(1);
   expect(await cantidad()).toBe(inicial+1);
   await expect(numero).toHaveText(String(inicial+1));
   const visita = (await db.query("select user_id,registrada_por from public.sesiones where origen='asistida' and salida_at is null and registrada_por=$1",[id])).rows;
